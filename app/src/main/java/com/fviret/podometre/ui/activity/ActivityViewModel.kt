@@ -23,7 +23,6 @@ import com.fviret.podometre.data.health.mergeStepsByDay
 import com.fviret.podometre.data.preferences.UserPreferences
 import com.fviret.podometre.data.preferences.UserPreferencesRepository
 import com.fviret.podometre.data.weather.DailyForecast
-import com.fviret.podometre.data.weather.HourlyForecast
 import com.fviret.podometre.data.weather.WeatherRepository
 import com.fviret.podometre.data.weather.WeatherState
 import com.fviret.podometre.R
@@ -57,27 +56,6 @@ import kotlin.coroutines.resume
 /** Nombre de mois en arrière maximum pour la navigation calendrier. */
 private const val MAX_CALENDAR_MONTHS_BACK = 12
 
-/** Pas mockés par décalage en jours (0 = aujourd'hui) pour l'émulateur. */
-private val EMULATOR_STEPS_BY_OFFSET = mapOf(
-    0 to 7_430L,
-    -1 to 6_200L,
-    -2 to 9_100L,
-    -3 to 4_850L,
-    -4 to 11_200L,
-    -5 to 7_760L,
-    -6 to 3_100L,
-)
-
-/** Génère un nombre de pas réaliste pour un jour donné sur émulateur (déterministe par jour). */
-private fun emulatorStepsForDay(date: LocalDate): Long {
-    val seed = date.dayOfMonth + date.monthValue * 31
-    val bases = longArrayOf(3_200, 8_500, 6_700, 11_200, 4_900, 9_800, 7_100, 5_500, 12_000, 2_800)
-    return bases[seed % bases.size]
-}
-
-/** Coordonnées mockées pour l'émulateur (Paris). */
-private const val EMULATOR_LATITUDE = 48.8566
-private const val EMULATOR_LONGITUDE = 2.3522
 
 /**
  * État de l'écran Activité.
@@ -595,7 +573,7 @@ class ActivityViewModel @Inject constructor(
     private fun loadStepsForOffset(offset: Int) {
         viewModelScope.launch {
             val steps = if (isEmulator()) {
-                EMULATOR_STEPS_BY_OFFSET[offset] ?: (5_000L + (offset * -137L).coerceAtLeast(0))
+                EmulatorActivityMocks.STEPS_BY_OFFSET[offset] ?: (5_000L + (offset * -137L).coerceAtLeast(0))
             } else {
                 val targetDate = LocalDate.now().plusDays(offset.toLong())
                 val sensorSteps = if (offset == 0) {
@@ -651,7 +629,7 @@ class ActivityViewModel @Inject constructor(
                 (1..month.lengthOfMonth())
                     .map { month.atDay(it) }
                     .filter { !it.isAfter(today) }
-                    .associateWith { date -> emulatorStepsForDay(date) }
+                    .associateWith { date -> EmulatorActivityMocks.stepsForDay(date) }
             } else {
                 val from = month.atDay(1).atStartOfDay(ZoneId.systemDefault()).toInstant()
                 val to = if (month == YearMonth.now()) Instant.now()
@@ -706,10 +684,10 @@ class ActivityViewModel @Inject constructor(
 
             if (isEmulator()) {
                 val mockCurrent = List(7) { i ->
-                    emulatorStepsForDay(currentWindowStart.plusDays(i.toLong()))
+                    EmulatorActivityMocks.stepsForDay(currentWindowStart.plusDays(i.toLong()))
                 }
                 val mockPrev = List(7) { i ->
-                    emulatorStepsForDay(prevWindowStart.plusDays(i.toLong()))
+                    EmulatorActivityMocks.stepsForDay(prevWindowStart.plusDays(i.toLong()))
                 }
                 _uiState.value = _uiState.value.copy(
                     currentWeekSteps = mockCurrent,
@@ -764,7 +742,7 @@ class ActivityViewModel @Inject constructor(
             if (isEmulator()) {
                 _uiState.value = _uiState.value.copy(
                     weatherState = WeatherState.NO_RAIN,
-                    dailyForecasts = emulatorDailyForecasts(),
+                    dailyForecasts = EmulatorActivityMocks.dailyForecasts(),
                     cityName = "Paris",
                 )
                 return@launch
@@ -786,7 +764,7 @@ class ActivityViewModel @Inject constructor(
             }
 
             val coords = getLastKnownLocation()
-            val (lat, lon) = coords ?: (EMULATOR_LATITUDE to EMULATOR_LONGITUDE)
+            val (lat, lon) = coords ?: (EmulatorActivityMocks.LATITUDE to EmulatorActivityMocks.LONGITUDE)
 
             val state = weatherRepository.getWeatherState(lat, lon)
             val forecasts = weatherRepository.getDailyForecasts(lat, lon)
@@ -800,48 +778,6 @@ class ActivityViewModel @Inject constructor(
                 isWeatherStale = weatherRepository.isCacheStale(),
             )
         }
-    }
-
-    /**
-     * Prévisions météo mock sur 7 jours glissants pour l'émulateur.
-     * Codes WMO variés pour tester tous les emojis et cas de précipitations.
-     */
-    private fun emulatorDailyForecasts(): List<DailyForecast> {
-        val today = java.time.LocalDate.now()
-        val codes  = listOf(0, 1, 3, 61, 80, 2, 95)
-        val maxT   = listOf(24.0, 22.0, 19.0, 17.0, 21.0, 25.0, 23.0)
-        val minT   = listOf(14.0, 13.0, 11.0, 10.0, 12.0, 15.0, 14.0)
-        val precip = listOf(0.0, 0.0, 0.0, 5.2, 1.8, 0.0, 3.0)
-        return List(7) { i ->
-            DailyForecast(
-                date = today.plusDays(i.toLong()),
-                weatherCode = codes[i],
-                tempMaxCelsius = maxT[i],
-                tempMinCelsius = minT[i],
-                precipitationMm = precip[i],
-                hourlyForecasts = emulatorHourlyForecasts(codes[i], minT[i], maxT[i]),
-            )
-        }
-    }
-
-    /**
-     * Génère des créneaux horaires mock (0h–23h) pour l'émulateur.
-     * La température évolue entre [minT] et [maxT] selon une courbe sinusoïdale simplifiée.
-     */
-    private fun emulatorHourlyForecasts(
-        dayCode: Int,
-        minT: Double,
-        maxT: Double,
-    ): List<HourlyForecast> = List(24) { h ->
-        val ratio = ((h - 6).coerceIn(0, 12) / 12.0)
-        val temp = minT + (maxT - minT) * ratio
-        val precip = if (dayCode in 51..99) (20 + h % 3 * 10).coerceAtMost(80) else 0
-        HourlyForecast(
-            hour = h,
-            tempCelsius = temp,
-            weatherCode = dayCode,
-            precipProbability = precip,
-        )
     }
 
     /**
