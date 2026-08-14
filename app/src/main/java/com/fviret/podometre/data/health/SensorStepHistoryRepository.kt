@@ -28,6 +28,27 @@ internal fun computeDailyDelta(previousRaw: Long, currentRaw: Long): Long =
     (currentRaw - previousRaw).coerceAtLeast(0L)
 
 /**
+ * Répartit [totalDelta] pas uniformément sur [missedDays] jours calendaires consécutifs
+ * (ordre chronologique), le reste de la division entière étant attribué au dernier jour.
+ *
+ * Utilisé par [SensorStepHistoryRepository.recordSnapshot] quand l'app est restée hors
+ * service plus d'un jour calendaire (deux relevés espacés de plus de 48h) : le delta total
+ * connu entre l'ancienne baseline et le dernier relevé ne peut pas être attribué avec
+ * certitude à un jour précis, donc cette répartition est une **estimation dégradée**
+ * (répartition uniforme), pas une mesure précise jour par jour — à préférer à laisser ces
+ * jours intermédiaires silencieusement à 0 (KAN-165).
+ */
+internal fun distributeMissedDays(missedDays: List<String>, totalDelta: Long): Map<String, Long> {
+    if (missedDays.isEmpty()) return emptyMap()
+    val perDay = totalDelta / missedDays.size
+    val remainder = totalDelta - perDay * missedDays.size
+    return missedDays.mapIndexed { index, day ->
+        val steps = if (index == missedDays.lastIndex) perDay + remainder else perDay
+        day to steps
+    }.toMap()
+}
+
+/**
  * État persisté : historique pas/jour finalisé + pointeur du jour en cours.
  * [dayStartRaw] est la valeur brute du capteur au premier relevé de [currentDay] — c'est
  * la référence servant à calculer les pas du jour en cours à tout moment
@@ -95,9 +116,12 @@ class SensorStepHistoryRepository @Inject constructor(
      * - Premier appel jamais effectué : initialise seulement le pointeur du jour courant.
      * - Même jour calendaire que [SensorStepHistoryState.currentDay] : met à jour
      *   [SensorStepHistoryState.lastRawCounterValue] uniquement (la baseline du jour ne bouge pas).
-     * - Nouveau jour calendaire détecté : finalise la veille dans [SensorStepHistoryState.stepsByDay]
-     *   via [computeDailyDelta] entre l'ancienne baseline et le dernier relevé connu, puis établit
-     *   la nouvelle baseline à partir de [rawCounterValue].
+     * - Nouveau jour calendaire détecté, écart d'1 jour : finalise la veille dans
+     *   [SensorStepHistoryState.stepsByDay] via [computeDailyDelta] entre l'ancienne baseline et
+     *   le dernier relevé connu, puis établit la nouvelle baseline à partir de [rawCounterValue].
+     * - Nouveau jour calendaire détecté, écart > 1 jour (app hors service plusieurs jours,
+     *   KAN-165) : le delta total connu est réparti sur tous les jours manqués via
+     *   [distributeMissedDays] — voir sa kdoc pour les limites de cette estimation dégradée.
      */
     suspend fun recordSnapshot(rawCounterValue: Long, today: LocalDate = LocalDate.now()) {
         withContext(Dispatchers.IO) {
@@ -114,8 +138,23 @@ class SensorStepHistoryRepository @Inject constructor(
                     todayStr -> state.copy(lastRawCounterValue = rawCounterValue)
                     else -> {
                         val finalizedDelta = computeDailyDelta(state.dayStartRaw, state.lastRawCounterValue)
+                        val previousDay = runCatching {
+                            LocalDate.parse(state.currentDay, DateTimeFormatter.ISO_LOCAL_DATE)
+                        }.getOrNull()
+                        val gapDays = previousDay?.let { java.time.temporal.ChronoUnit.DAYS.between(it, today) } ?: 1L
+
+                        val finalizedEntries = if (previousDay != null && gapDays > 1) {
+                            val missedDays = generateSequence(previousDay) { it.plusDays(1) }
+                                .takeWhile { it.isBefore(today) }
+                                .map { it.format(DateTimeFormatter.ISO_LOCAL_DATE) }
+                                .toList()
+                            distributeMissedDays(missedDays, finalizedDelta)
+                        } else {
+                            mapOf(state.currentDay to finalizedDelta)
+                        }
+
                         state.copy(
-                            stepsByDay = state.stepsByDay + (state.currentDay to finalizedDelta),
+                            stepsByDay = state.stepsByDay + finalizedEntries,
                             currentDay = todayStr,
                             dayStartRaw = rawCounterValue,
                             lastRawCounterValue = rawCounterValue,
