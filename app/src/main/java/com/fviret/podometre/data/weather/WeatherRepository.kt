@@ -22,18 +22,6 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import javax.inject.Singleton
 
-// ── Modèle public ────────────────────────────────────────────────────────────
-
-/**
- * Données météo d'une heure précise (prévision ou actuelle).
- * Équivalent iOS : WeatherData dans WeatherService.swift
- */
-data class WeatherData(
-    val temperatureCelsius: Double,
-    val weatherCode: Int,
-    val timestampMs: Long = System.currentTimeMillis()
-)
-
 // ── DTOs Open-Meteo ──────────────────────────────────────────────────────────
 
 @Serializable
@@ -116,7 +104,6 @@ class WeatherRepository @Inject constructor(
 
     private var cachedState: WeatherState? = null
     private var cachedForecasts: List<DailyForecast> = emptyList()
-    private var cachedData: WeatherData? = null
     private var cachedCityName: String = ""
     private var lastFetchMs: Long = 0L
     private var lastFetchLat: Double = Double.NaN
@@ -175,14 +162,6 @@ class WeatherRepository @Inject constructor(
         return cachedForecasts
     }
 
-    /**
-     * Retourne les données météo brutes (code WMO) pour les coordonnées données.
-     */
-    suspend fun getWeather(latitude: Double, longitude: Double): WeatherData? {
-        ensureFresh(latitude, longitude)
-        return cachedData
-    }
-
     private suspend fun ensureFresh(latitude: Double, longitude: Double) {
         val now = System.currentTimeMillis()
         val cacheAge = now - lastFetchMs
@@ -213,8 +192,6 @@ class WeatherRepository @Inject constructor(
                 nextHourCode(current.time, hourly)?.let { isRainCode(it) } == true -> WeatherState.RAIN_SOON
                 else -> WeatherState.NO_RAIN
             }
-
-            cachedData = WeatherData(temperatureCelsius = 0.0, weatherCode = current.weatherCode)
 
             // Indexer les créneaux horaires par date
             val hourlyFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm")
