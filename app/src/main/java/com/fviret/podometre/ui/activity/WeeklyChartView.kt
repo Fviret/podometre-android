@@ -38,11 +38,13 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.ceil
 
 /**
- * Graphe en courbes comparant la semaine ISO courante et la semaine précédente.
+ * Graphe en courbes comparant les 7 derniers jours (fenêtre glissante se terminant
+ * aujourd'hui) à la fenêtre de 7 jours précédente.
  * Titre + légende en haut, dessin Canvas Compose pur, sans bibliothèque externe.
- * [currentWeek] et [previousWeek] : 7 valeurs (lundi → dimanche).
- * [dayLabels] : 7 étiquettes correspondant aux jours Lu … Di.
- * [todayIndex] : indice du jour courant dans la semaine ISO (0=lundi … 6=dimanche).
+ * [currentWeek] et [previousWeek] : 7 valeurs, la dernière étant toujours aujourd'hui.
+ * [dayLabels] : 7 étiquettes correspondant aux 7 derniers jours réels.
+ * [todayIndex] : indice du jour courant dans la grille — toujours 6 (dernière position),
+ * la fenêtre se terminant systématiquement sur aujourd'hui.
  * Équivalent iOS : WeeklyBarChartView.swift
  */
 @Composable
