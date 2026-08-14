@@ -1,5 +1,7 @@
 package com.fviret.podometre.ui.activity
 
+import com.fviret.podometre.data.health.computeStreakFromMap
+import com.fviret.podometre.data.health.mergeStepsByDay
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue

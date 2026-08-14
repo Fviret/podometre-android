@@ -18,6 +18,8 @@ import com.fviret.podometre.data.aphorism.AphorismRepository
 import com.fviret.podometre.data.health.HealthConnectRepository
 import com.fviret.podometre.data.health.SensorStepHistoryRepository
 import com.fviret.podometre.data.health.computeDailyDelta
+import com.fviret.podometre.data.health.computeStreakFromMap
+import com.fviret.podometre.data.health.mergeStepsByDay
 import com.fviret.podometre.data.preferences.UserPreferences
 import com.fviret.podometre.data.preferences.UserPreferencesRepository
 import com.fviret.podometre.data.weather.DailyForecast
@@ -54,53 +56,6 @@ import kotlin.coroutines.resume
 
 /** Nombre de mois en arrière maximum pour la navigation calendrier. */
 private const val MAX_CALENDAR_MONTHS_BACK = 12
-
-/**
- * Fusionne deux sources de pas/jour par priorité : [primary] gagne pour chaque jour où elle a
- * une valeur exploitable (> 0), [secondary] ne comble que les jours où [primary] n'a rien.
- *
- * Depuis KAN-156 (élargissement), le capteur local (`SensorStepHistoryRepository`) est la source
- * **primaire** — accès direct au hardware, sans dépendre d'une app tierce. Health Connect n'est
- * plus que la source secondaire, utilisée pour combler les jours sans relevé capteur (avant la
- * première capture, permission `ACTIVITY_RECOGNITION` refusée temporairement…). Cette inversion
- * corrige le cas des OEM (Honor, Huawei, Xiaomi…) qui n'écrivent jamais dans Health Connect —
- * plutôt que de dépendre d'eux en source par défaut, l'app ne s'y fie qu'en secours.
- */
-internal fun mergeStepsByDay(
-    primary: Map<LocalDate, Long>,
-    secondary: Map<LocalDate, Long>,
-): Map<LocalDate, Long> {
-    val allDates = primary.keys + secondary.keys
-    return allDates.associateWith { date ->
-        val primarySteps = primary[date] ?: 0L
-        if (primarySteps > 0L) primarySteps else (secondary[date] ?: 0L)
-    }
-}
-
-/**
- * Calcule le streak de jours consécutifs où les pas >= [goalSteps], depuis [today] en remontant.
- * Version pure de [HealthConnectRepository.computeStreak] qui accepte une map déjà fusionnée
- * (Health Connect + fallback capteur) au lieu de lire directement Health Connect.
- */
-internal fun computeStreakFromMap(
-    stepsByDay: Map<LocalDate, Long>,
-    goalSteps: Long,
-    today: LocalDate,
-): Int {
-    var streak = 0
-    var day = today
-    val limit = today.minusDays(364)
-    while (day >= limit) {
-        val steps = stepsByDay[day] ?: 0L
-        if (steps >= goalSteps) {
-            streak++
-            day = day.minusDays(1)
-        } else {
-            break
-        }
-    }
-    return streak
-}
 
 /** Pas mockés par décalage en jours (0 = aujourd'hui) pour l'émulateur. */
 private val EMULATOR_STEPS_BY_OFFSET = mapOf(
