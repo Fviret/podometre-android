@@ -142,4 +142,69 @@ class SensorStepHistoryRepositoryTest {
     fun `readStepsSince retourne 0 sans aucun releve`() = runTest {
         assertEquals(0L, repository.readStepsSince(from = day1, today = day1))
     }
+
+    // ── Rattrapage des jours sautés (KAN-165) ─────────────────────────────
+
+    @Test
+    fun `distributeMissedDays repartit uniformement sans perte ni duplication`() {
+        val result = distributeMissedDays(listOf("2026-08-01", "2026-08-02", "2026-08-03"), 10_000L)
+        assertEquals(3_333L, result["2026-08-01"])
+        assertEquals(3_333L, result["2026-08-02"])
+        assertEquals(3_334L, result["2026-08-03"]) // reste attribué au dernier jour
+        assertEquals(10_000L, result.values.sum())
+    }
+
+    @Test
+    fun `distributeMissedDays retourne vide si aucun jour manque`() {
+        assertEquals(emptyMap<String, Long>(), distributeMissedDays(emptyList(), 5_000L))
+    }
+
+    @Test
+    fun `ecart de 2 jours repartit le delta sur les deux jours sautes`() = runTest {
+        val day5 = LocalDate.of(2026, 8, 5)
+        repository.recordSnapshot(rawCounterValue = 0L, today = day1)
+        repository.recordSnapshot(rawCounterValue = 10_000L, today = day1) // day1 en cours
+        // App hors service : prochain relevé 4 jours plus tard (écart calendaire de 2 jours
+        // entre day1 et day3 aurait été le cas simple ; ici on teste day1 -> day3 = 2 jours d'écart).
+        val day3Local = LocalDate.of(2026, 8, 3)
+        repository.recordSnapshot(rawCounterValue = 16_000L, today = day3Local)
+
+        val history = repository.readStepsByDay(day1, day3Local)
+        // Delta connu = dernier relevé avant le changement de jour (10 000) - baseline (0) = 10 000,
+        // réparti sur day1 et day2 (jours manqués). Le relevé à 16 000 devient la nouvelle baseline.
+        assertEquals(5_000L, history[day1])
+        assertEquals(5_000L, history[day2])
+        assertEquals(10_000L, (history[day1] ?: 0L) + (history[day2] ?: 0L))
+    }
+
+    @Test
+    fun `ecart de 5 jours repartit le delta sans perte`() = runTest {
+        val day1Local = LocalDate.of(2026, 8, 1)
+        val day6 = LocalDate.of(2026, 8, 6)
+        repository.recordSnapshot(rawCounterValue = 0L, today = day1Local)
+        repository.recordSnapshot(rawCounterValue = 20_003L, today = day1Local)
+        // Prochain relevé 5 jours plus tard : day1..day5 manqués, day6 devient le nouveau jour courant.
+        repository.recordSnapshot(rawCounterValue = 25_003L, today = day6)
+
+        val history = repository.readStepsByDay(day1Local, day6)
+        val missedDaysTotal = history.values.sum()
+        // Delta connu = dernier relevé avant le changement de jour (20 003) - baseline (0) = 20 003.
+        assertEquals(20_003L, missedDaysTotal)
+        // 5 jours manqués (1..5 août), delta 20 003 -> 4000 par jour, reste 3 sur le dernier (5 août).
+        assertEquals(4_000L, history[LocalDate.of(2026, 8, 1)])
+        assertEquals(4_000L, history[LocalDate.of(2026, 8, 2)])
+        assertEquals(4_000L, history[LocalDate.of(2026, 8, 3)])
+        assertEquals(4_000L, history[LocalDate.of(2026, 8, 4)])
+        assertEquals(4_003L, history[LocalDate.of(2026, 8, 5)])
+    }
+
+    @Test
+    fun `ecart d 1 jour garde le comportement existant sans repartition`() = runTest {
+        repository.recordSnapshot(rawCounterValue = 100_000L, today = day1)
+        repository.recordSnapshot(rawCounterValue = 107_200L, today = day1)
+        repository.recordSnapshot(rawCounterValue = 108_000L, today = day2)
+
+        val history = repository.readStepsByDay(day1, day1)
+        assertEquals(7_200L, history[day1])
+    }
 }

@@ -18,6 +18,8 @@ import com.fviret.podometre.data.aphorism.AphorismRepository
 import com.fviret.podometre.data.health.HealthConnectRepository
 import com.fviret.podometre.data.health.SensorStepHistoryRepository
 import com.fviret.podometre.data.health.computeDailyDelta
+import com.fviret.podometre.data.health.computeStreakFromMap
+import com.fviret.podometre.data.health.mergeStepsByDay
 import com.fviret.podometre.data.preferences.UserPreferences
 import com.fviret.podometre.data.preferences.UserPreferencesRepository
 import com.fviret.podometre.data.weather.DailyForecast
@@ -54,52 +56,6 @@ import kotlin.coroutines.resume
 /** Nombre de mois en arrière maximum pour la navigation calendrier. */
 private const val MAX_CALENDAR_MONTHS_BACK = 12
 
-/**
- * Fusionne deux sources de pas/jour par priorité : [primary] gagne pour chaque jour où elle a
- * une valeur exploitable (> 0), [secondary] ne comble que les jours où [primary] n'a rien.
- *
- * Depuis KAN-156 (élargissement), le capteur local (`SensorStepHistoryRepository`) est la source
- * **primaire** — accès direct au hardware, sans dépendre d'une app tierce. Health Connect n'est
- * plus que la source secondaire, utilisée pour combler les jours sans relevé capteur (avant la
- * première capture, permission `ACTIVITY_RECOGNITION` refusée temporairement…). Cette inversion
- * corrige le cas des OEM (Honor, Huawei, Xiaomi…) qui n'écrivent jamais dans Health Connect —
- * plutôt que de dépendre d'eux en source par défaut, l'app ne s'y fie qu'en secours.
- */
-internal fun mergeStepsByDay(
-    primary: Map<LocalDate, Long>,
-    secondary: Map<LocalDate, Long>,
-): Map<LocalDate, Long> {
-    val allDates = primary.keys + secondary.keys
-    return allDates.associateWith { date ->
-        val primarySteps = primary[date] ?: 0L
-        if (primarySteps > 0L) primarySteps else (secondary[date] ?: 0L)
-    }
-}
-
-/**
- * Calcule le streak de jours consécutifs où les pas >= [goalSteps], depuis [today] en remontant.
- * Version pure de [HealthConnectRepository.computeStreak] qui accepte une map déjà fusionnée
- * (Health Connect + fallback capteur) au lieu de lire directement Health Connect.
- */
-internal fun computeStreakFromMap(
-    stepsByDay: Map<LocalDate, Long>,
-    goalSteps: Long,
-    today: LocalDate,
-): Int {
-    var streak = 0
-    var day = today
-    val limit = today.minusDays(364)
-    while (day >= limit) {
-        val steps = stepsByDay[day] ?: 0L
-        if (steps >= goalSteps) {
-            streak++
-            day = day.minusDays(1)
-        } else {
-            break
-        }
-    }
-    return streak
-}
 
 /**
  * État de l'écran Activité.
@@ -390,14 +346,12 @@ class ActivityViewModel @Inject constructor(
 
             // Fusion capteur (primaire, KAN-156) / Health Connect (secondaire) sur les deux semaines,
             // comme dans loadWeeklyData — plus d'appel HC direct pour ce récapitulatif (KAN-157).
-            val sensorMap = sensorStepHistoryRepository.readStepsByDay(prevMonday, today.minusDays(1))
-            val hcMap = healthConnectRepository.readStepsByDay(prevStart, currentEnd)
-            val mergedMap = mergeStepsByDay(sensorMap, hcMap).toMutableMap()
-            val todaySteps = maxOf(
-                _uiState.value.stepsToday,
-                sensorStepHistoryRepository.readTodayStepsEstimate(today) ?: 0L,
-                hcMap[today] ?: 0L,
+            val merged = loadMergedStepsByDay(
+                sensorFrom = prevMonday, sensorTo = today.minusDays(1),
+                hcFrom = prevStart, hcTo = currentEnd,
             )
+            val mergedMap = merged.byDay.toMutableMap()
+            val todaySteps = resolveTodaySteps(today, merged.hcMap)
             if (todaySteps > 0L) mergedMap[today] = todaySteps
 
             // Pas par jour cette semaine
@@ -451,6 +405,51 @@ class ActivityViewModel @Inject constructor(
     }
 
     /**
+     * Résultat de [loadMergedStepsByDay] : la map fusionnée (capteur primaire / HC secondaire,
+     * voir [mergeStepsByDay]) accompagnée de la map Health Connect brute — utile aux appelants
+     * qui doivent ensuite compléter le jour courant via [resolveTodaySteps].
+     */
+    private data class MergedStepsByDay(
+        val byDay: Map<LocalDate, Long>,
+        val hcMap: Map<LocalDate, Long>,
+    )
+
+    /**
+     * Lit et fusionne les pas/jour du capteur local (primaire, KAN-156) et de Health Connect
+     * (secondaire) sur les plages [sensorFrom]..[sensorTo] et [hcFrom]..[hcTo] — factorise le
+     * pattern répété dans [loadWeeklyRecapData], [loadStreak], [loadCalendarMonth] et
+     * [loadWeeklyData] (KAN-166). Les deux plages peuvent différer car la lecture capteur
+     * ([SensorStepHistoryRepository.readStepsByDay]) prend des [LocalDate] alors que la lecture
+     * Health Connect prend des [Instant].
+     */
+    private suspend fun loadMergedStepsByDay(
+        sensorFrom: LocalDate,
+        sensorTo: LocalDate,
+        hcFrom: Instant,
+        hcTo: Instant,
+    ): MergedStepsByDay {
+        val sensorMap = sensorStepHistoryRepository.readStepsByDay(sensorFrom, sensorTo)
+        val hcMap = healthConnectRepository.readStepsByDay(hcFrom, hcTo)
+        return MergedStepsByDay(byDay = mergeStepsByDay(sensorMap, hcMap), hcMap = hcMap)
+    }
+
+    /**
+     * Résout les pas d'aujourd'hui en combinant, comme au fil de l'eau du capteur live, la
+     * valeur déjà affichée ([ActivityUiState.stepsToday]), l'estimation capteur persistée
+     * ([SensorStepHistoryRepository.readTodayStepsEstimate]) et, si fourni, le relevé Health
+     * Connect du jour dans [hcMap] — jamais présent dans l'historique capteur finalisé
+     * ([SensorStepHistoryRepository.readStepsByDay]), qui exclut toujours le jour en cours.
+     * [hcMap] est omis pour [loadStreak], qui n'a historiquement jamais inclus cette source
+     * dans le calcul (le merge final l'écrase de toute façon).
+     */
+    private suspend fun resolveTodaySteps(today: LocalDate, hcMap: Map<LocalDate, Long>? = null): Long =
+        maxOf(
+            _uiState.value.stepsToday,
+            sensorStepHistoryRepository.readTodayStepsEstimate(today) ?: 0L,
+            hcMap?.get(today) ?: 0L,
+        )
+
+    /**
      * Charge le streak de jours consécutifs depuis Health Connect.
      * Appelé uniquement à l'initialisation et au retour en foreground — jamais lors d'un
      * changement de jour (KAN-92). [computeStreak] part toujours d'aujourd'hui : la valeur
@@ -469,18 +468,15 @@ class ActivityViewModel @Inject constructor(
                 val zone = ZoneId.systemDefault()
                 val today = LocalDate.now(zone)
                 val from = today.minusDays(364)
-                val sensorMap = sensorStepHistoryRepository.readStepsByDay(from, today.minusDays(1))
-                val hcMap = healthConnectRepository.readStepsByDay(
-                    from.atStartOfDay(zone).toInstant(), Instant.now()
+                val merged = loadMergedStepsByDay(
+                    sensorFrom = from, sensorTo = today.minusDays(1),
+                    hcFrom = from.atStartOfDay(zone).toInstant(), hcTo = Instant.now(),
                 )
                 // Aujourd'hui : privilégie l'état live déjà affiché (plus frais que l'estimation
                 // capteur, elle-même throttlée à 60 s — voir maybeRecordSensorSnapshot).
-                val todaySteps = maxOf(
-                    _uiState.value.stepsToday,
-                    sensorStepHistoryRepository.readTodayStepsEstimate(today) ?: 0L,
-                )
-                val merged = mergeStepsByDay(sensorMap, hcMap) + (today to todaySteps)
-                computeStreakFromMap(merged, goal, today)
+                val todaySteps = resolveTodaySteps(today)
+                val finalMap = merged.byDay + (today to todaySteps)
+                computeStreakFromMap(finalMap, goal, today)
             }
             _uiState.value = _uiState.value.copy(streak = streak)
         }
@@ -638,20 +634,18 @@ class ActivityViewModel @Inject constructor(
                 val from = month.atDay(1).atStartOfDay(ZoneId.systemDefault()).toInstant()
                 val to = if (month == YearMonth.now()) Instant.now()
                 else month.atEndOfMonth().plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant()
-                val sensorMap = sensorStepHistoryRepository.readStepsByDay(month.atDay(1), month.atEndOfMonth())
-                val hcMap = healthConnectRepository.readStepsByDay(from, to)
-                val merged = mergeStepsByDay(sensorMap, hcMap).toMutableMap()
+                val merged = loadMergedStepsByDay(
+                    sensorFrom = month.atDay(1), sensorTo = month.atEndOfMonth(),
+                    hcFrom = from, hcTo = to,
+                )
+                val mergedMap = merged.byDay.toMutableMap()
                 // Le jour en cours n'est jamais dans l'historique capteur finalisé (readStepsByDay) :
                 // complète avec l'estimation live si le mois affiché inclut aujourd'hui.
                 if (!month.atDay(1).isAfter(today) && !month.atEndOfMonth().isBefore(today)) {
-                    val todaySteps = maxOf(
-                        _uiState.value.stepsToday,
-                        sensorStepHistoryRepository.readTodayStepsEstimate(today) ?: 0L,
-                        hcMap[today] ?: 0L,
-                    )
-                    if (todaySteps > 0L) merged[today] = todaySteps
+                    val todaySteps = resolveTodaySteps(today, merged.hcMap)
+                    if (todaySteps > 0L) mergedMap[today] = todaySteps
                 }
-                merged
+                mergedMap
             }
             val total = stepsMap.values.sum()
             _uiState.value = _uiState.value.copy(
@@ -707,20 +701,20 @@ class ActivityViewModel @Inject constructor(
                 val prevFrom = prevWindowStart.atStartOfDay(zone).toInstant()
                 val prevTo = currentWindowStart.atStartOfDay(zone).toInstant()
 
-                val hcCurrMap = healthConnectRepository.readStepsByDay(currFrom, Instant.now())
-                val hcPrevMap = healthConnectRepository.readStepsByDay(prevFrom, prevTo)
                 // Fenêtre précédente : entièrement finalisée, pas de "aujourd'hui" à gérer à part.
-                val sensorPrevMap = sensorStepHistoryRepository.readStepsByDay(prevWindowStart, prevWindowStart.plusDays(6))
-                val prevMap = mergeStepsByDay(sensorPrevMap, hcPrevMap)
+                val prevMerged = loadMergedStepsByDay(
+                    sensorFrom = prevWindowStart, sensorTo = prevWindowStart.plusDays(6),
+                    hcFrom = prevFrom, hcTo = prevTo,
+                )
+                val prevMap = prevMerged.byDay
                 // Fenêtre courante : exclut aujourd'hui de l'historique finalisé (jamais présent),
                 // complété séparément par l'estimation live.
-                val sensorCurrMap = sensorStepHistoryRepository.readStepsByDay(currentWindowStart, today.minusDays(1))
-                val todaySteps = maxOf(
-                    _uiState.value.stepsToday,
-                    sensorStepHistoryRepository.readTodayStepsEstimate(today) ?: 0L,
-                    hcCurrMap[today] ?: 0L,
+                val currMerged = loadMergedStepsByDay(
+                    sensorFrom = currentWindowStart, sensorTo = today.minusDays(1),
+                    hcFrom = currFrom, hcTo = Instant.now(),
                 )
-                val currMap = mergeStepsByDay(sensorCurrMap, hcCurrMap) + (today to todaySteps)
+                val todaySteps = resolveTodaySteps(today, currMerged.hcMap)
+                val currMap = currMerged.byDay + (today to todaySteps)
 
                 val currentWeek = List(7) { i ->
                     currMap[currentWindowStart.plusDays(i.toLong())] ?: 0L
