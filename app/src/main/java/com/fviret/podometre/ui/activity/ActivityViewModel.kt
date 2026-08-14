@@ -685,37 +685,38 @@ class ActivityViewModel @Inject constructor(
     }
 
     /**
-     * Charge les pas sur la semaine ISO courante (lundi → dimanche) :
-     * - currentWeek  : lundi → dimanche de la semaine en cours (index 0=Lu … 6=Di)
-     * - previousWeek : lundi → dimanche de la semaine précédente
-     * [weekTodayIndex] : position du jour courant dans la grille (0=lundi … 6=dimanche),
-     * utilisé pour surligner le bon label en vert sur l'axe X.
-     * Cohérent avec le calendrier mensuel qui commence également le lundi.
+     * Charge les pas sur une fenêtre glissante de 7 jours se terminant TOUJOURS aujourd'hui
+     * (et non la semaine ISO lundi→dimanche, qui affichait des jours futurs vides tant que la
+     * semaine n'était pas terminée — incohérent avec le titre "7 derniers jours" du graphe) :
+     * - currentWeek  : aujourd'hui-6 → aujourd'hui (index 0=le plus ancien … 6=aujourd'hui)
+     * - previousWeek : les 7 jours immédiatement précédents (même fenêtre, décalée de 7 jours)
+     * [weekTodayIndex] vaut donc toujours 6 — conservé comme champ pour ne pas changer le
+     * contrat de [WeeklyChartView], qui l'utilise pour mettre le dernier label en évidence.
      */
     private fun loadWeeklyData() {
         viewModelScope.launch {
             val today = LocalDate.now()
             val dayFmt = DateTimeFormatter.ofPattern("EEE", Locale.getDefault())
 
-            // Lundi de la semaine ISO courante
-            val weekStart = today.with(java.time.DayOfWeek.MONDAY)
-            val prevWeekStart = weekStart.minusWeeks(1)
+            // Fenêtre glissante de 7 jours se terminant aujourd'hui (pas la semaine ISO).
+            val currentWindowStart = today.minusDays(6)
+            val prevWindowStart = currentWindowStart.minusDays(7)
 
-            // Labels fixes Lu Ma Me Je Ve Sa Di (ne dépendent pas de la date du jour)
+            // Labels réels des 7 derniers jours (le dernier est toujours aujourd'hui).
             val labels = List(7) { i ->
-                val d = weekStart.plusDays(i.toLong())
+                val d = currentWindowStart.plusDays(i.toLong())
                 d.format(dayFmt).replaceFirstChar { it.uppercaseChar() }.take(2)
             }
 
-            // Indice du jour courant dans la semaine ISO (MONDAY=1 → index 0, SUNDAY=7 → index 6)
-            val todayIndex = today.dayOfWeek.value - 1
+            // La fenêtre se termine toujours sur aujourd'hui : dernier index de la grille.
+            val todayIndex = 6
 
             if (isEmulator()) {
                 val mockCurrent = List(7) { i ->
-                    emulatorStepsForDay(weekStart.plusDays(i.toLong()))
+                    emulatorStepsForDay(currentWindowStart.plusDays(i.toLong()))
                 }
                 val mockPrev = List(7) { i ->
-                    emulatorStepsForDay(prevWeekStart.plusDays(i.toLong()))
+                    emulatorStepsForDay(prevWindowStart.plusDays(i.toLong()))
                 }
                 _uiState.value = _uiState.value.copy(
                     currentWeekSteps = mockCurrent,
@@ -725,18 +726,18 @@ class ActivityViewModel @Inject constructor(
                 )
             } else {
                 val zone = ZoneId.systemDefault()
-                val currFrom = weekStart.atStartOfDay(zone).toInstant()
-                val prevFrom = prevWeekStart.atStartOfDay(zone).toInstant()
-                val prevTo = weekStart.atStartOfDay(zone).toInstant()
+                val currFrom = currentWindowStart.atStartOfDay(zone).toInstant()
+                val prevFrom = prevWindowStart.atStartOfDay(zone).toInstant()
+                val prevTo = currentWindowStart.atStartOfDay(zone).toInstant()
 
                 val hcCurrMap = healthConnectRepository.readStepsByDay(currFrom, Instant.now())
                 val hcPrevMap = healthConnectRepository.readStepsByDay(prevFrom, prevTo)
-                // Semaine précédente : entièrement finalisée, pas de "aujourd'hui" à gérer à part.
-                val sensorPrevMap = sensorStepHistoryRepository.readStepsByDay(prevWeekStart, prevWeekStart.plusDays(6))
+                // Fenêtre précédente : entièrement finalisée, pas de "aujourd'hui" à gérer à part.
+                val sensorPrevMap = sensorStepHistoryRepository.readStepsByDay(prevWindowStart, prevWindowStart.plusDays(6))
                 val prevMap = mergeStepsByDay(sensorPrevMap, hcPrevMap)
-                // Semaine courante : exclut aujourd'hui de l'historique finalisé (jamais présent),
+                // Fenêtre courante : exclut aujourd'hui de l'historique finalisé (jamais présent),
                 // complété séparément par l'estimation live.
-                val sensorCurrMap = sensorStepHistoryRepository.readStepsByDay(weekStart, today.minusDays(1))
+                val sensorCurrMap = sensorStepHistoryRepository.readStepsByDay(currentWindowStart, today.minusDays(1))
                 val todaySteps = maxOf(
                     _uiState.value.stepsToday,
                     sensorStepHistoryRepository.readTodayStepsEstimate(today) ?: 0L,
@@ -745,10 +746,10 @@ class ActivityViewModel @Inject constructor(
                 val currMap = mergeStepsByDay(sensorCurrMap, hcCurrMap) + (today to todaySteps)
 
                 val currentWeek = List(7) { i ->
-                    currMap[weekStart.plusDays(i.toLong())] ?: 0L
+                    currMap[currentWindowStart.plusDays(i.toLong())] ?: 0L
                 }
                 val previousWeek = List(7) { i ->
-                    prevMap[prevWeekStart.plusDays(i.toLong())] ?: 0L
+                    prevMap[prevWindowStart.plusDays(i.toLong())] ?: 0L
                 }
                 _uiState.value = _uiState.value.copy(
                     currentWeekSteps = currentWeek,
