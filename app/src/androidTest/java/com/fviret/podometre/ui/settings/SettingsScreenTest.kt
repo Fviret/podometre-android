@@ -39,6 +39,7 @@ class SettingsScreenTest {
         viewModel = SettingsViewModel(
             userPreferencesRepository = TestFactories.userPreferencesRepository(),
             healthConnectRepository = TestFactories.healthConnectRepository(context),
+            sensorStepHistoryRepository = TestFactories.sensorStepHistoryRepository(context),
             journeyProgressRepository = TestFactories.journeyProgressRepository(context),
             aphorismRepository = AphorismRepository(
                 context = context,
