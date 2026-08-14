@@ -5,11 +5,15 @@ import androidx.lifecycle.viewModelScope
 import com.fviret.podometre.data.aphorism.Aphorism
 import com.fviret.podometre.data.aphorism.AphorismRepository
 import com.fviret.podometre.data.health.HealthConnectRepository
+import com.fviret.podometre.data.health.SensorStepHistoryRepository
+import com.fviret.podometre.data.health.computeStreakFromMap
+import com.fviret.podometre.data.health.mergeStepsByDay
 import com.fviret.podometre.data.journey.JourneyProgressRepository
 import com.fviret.podometre.data.preferences.UserPreferences
 import com.fviret.podometre.data.preferences.UserPreferencesRepository
 import com.fviret.podometre.domain.JourneyData
 import com.fviret.podometre.ui.theme.AppColors
+import com.fviret.podometre.util.isEmulator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +25,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import javax.inject.Inject
 
 /** Valeurs autorisées pour l'objectif quotidien de pas (500 à 100 000 par pas de 500). */
@@ -47,6 +54,7 @@ val STEP_BADGE_THRESHOLDS: List<Long> = listOf(5_000L, 10_000L, 20_000L, 30_000L
 class SettingsViewModel @Inject constructor(
     private val userPreferencesRepository: UserPreferencesRepository,
     private val healthConnectRepository: HealthConnectRepository,
+    private val sensorStepHistoryRepository: SensorStepHistoryRepository,
     private val journeyProgressRepository: JourneyProgressRepository,
     private val aphorismRepository: AphorismRepository,
 ) : ViewModel() {
@@ -98,16 +106,41 @@ class SettingsViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
+    /**
+     * Streak de jours consécutifs avec objectif atteint, fusion capteur+Health Connect (KAN-164).
+     * Utilise la même implémentation que l'écran Activité ([computeStreakFromMap]) pour garantir
+     * une valeur cohérente entre les deux écrans — notamment sur les appareils (Honor/Huawei/
+     * Xiaomi) où Health Connect reste vide et où seul le capteur local a des données.
+     * Sur émulateur, délègue directement à [HealthConnectRepository.computeStreak] (mock déterministe).
+     */
     @OptIn(ExperimentalCoroutinesApi::class)
     val streak: StateFlow<Int> = userPreferences
         .flatMapLatest { prefs ->
-            flow { emit(healthConnectRepository.computeStreak(prefs.dailyStepGoal.toLong())) }
+            flow { emit(computeMergedStreak(prefs.dailyStepGoal.toLong())) }
         }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = 0,
         )
+
+    /**
+     * Calcule le streak fusionné capteur+Health Connect pour [goal] pas/jour.
+     * Voir [ActivityViewModel][com.fviret.podometre.ui.activity.ActivityViewModel] `loadStreak()`
+     * pour la version équivalente utilisée sur l'écran Activité.
+     */
+    private suspend fun computeMergedStreak(goal: Long): Int {
+        if (isEmulator()) return healthConnectRepository.computeStreak(goal)
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val from = today.minusDays(364)
+        val sensorMap = sensorStepHistoryRepository.readStepsByDay(from, today)
+        val hcMap = healthConnectRepository.readStepsByDay(
+            from.atStartOfDay(zone).toInstant(), Instant.now()
+        )
+        val merged = mergeStepsByDay(sensorMap, hcMap)
+        return computeStreakFromMap(merged, goal, today)
+    }
 
     /**
      * Persiste le nouvel objectif quotidien de pas dans DataStore.
